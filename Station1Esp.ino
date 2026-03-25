@@ -27,6 +27,7 @@
 //    [19] State machine para sa connection lifecycle:
 //         WIFI_DOWN → WIFI_UP → WS_CONNECTING → WS_UP
 //         Malinaw ang flow, walang race condition sa flags.
+//         Malinaw ang flow, walang race condition sa flags.
 // ============================================================
 
 #include <WiFi.h>
