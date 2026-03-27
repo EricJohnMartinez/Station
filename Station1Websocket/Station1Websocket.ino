@@ -1,8 +1,6 @@
 #include <ModbusMaster.h>
 #include <RTClib.h>
-#include <SD.h>
 #include <Wire.h>
-#include <SPI.h>
 #include <avr/wdt.h>
 
 // ============================================================
@@ -16,11 +14,6 @@
 
 #define SOIL_TX3        14    // TX3 — Soil RS485 RXD
 #define SOIL_RX3        15    // RX3 — Soil RS485 TXD
-
-#define SD_CS_PIN       53
-#define SD_MOSI_PIN     51
-#define SD_MISO_PIN     50
-#define SD_SCK_PIN      52
 
 #define RTC_SDA_PIN     20    // I2C SDA — RTC DS3231
 #define RTC_SCL_PIN     21    // I2C SCL — RTC DS3231
@@ -59,33 +52,12 @@ const float VOLTAGE_CALIBRATION = 0.76;   // ADC voltage divider calibration
 const float TIP_AMOUNT          = 0.20;   // mm rainfall per tipping bucket tip
 
 // ============================================================
-//  CYCLE TIMING — "finish-then-wait" pattern
+//  LOOP BEHAVIOR
 //
-//  TARGET CYCLE: 30 seconds total
-//
-//  WHY NOT millis()-BASED INTERVAL:
-//    millis() interval fires at fixed wall-clock time regardless
-//    of how long the previous cycle took. If a sensor hangs for
-//    3–4s (Modbus timeout), the next trigger fires 3–4s early
-//    and OVERLAPS with SD write or flush of the prior cycle.
-//
-//  THIS PATTERN INSTEAD:
-//    1. Record cycleStart = millis() at top of loop()
-//    2. Run all queries sequentially, wdt_reset() between each
-//    3. Compute elapsed = millis() - cycleStart after all done
-//    4. delay() the REMAINDER = TARGET - elapsed (min 0)
-//    → Next cycle never starts until current one FULLY finishes
-//    → No overlap possible — ever
-//    → If cycle exceeds target (multiple timeouts), remainder = 0
-//       and next cycle starts immediately with no negative delay
-//
-//  WORST CASE ACTIVE TIME (normal sensor response):
-//    Solar + Wind + Temp/Hum + Pressure + Lux + Soil
-//    + Rain + Battery + Flush + SD write ≈ 14s
-//    Remainder = 30 - 14 = ~16s padded wait
-//    WDT pets occur every ~2s max during active phase = SAFE ✅
+//  Continuous sequential polling (no fixed remainder delay).
+//  Each new cycle starts immediately after the previous cycle
+//  fully finishes.
 // ============================================================
-const unsigned long TARGET_CYCLE_MS = 30000UL;
 
 // ============================================================
 //  MODBUS NODES
@@ -104,7 +76,6 @@ const unsigned long TARGET_CYCLE_MS = 30000UL;
 //    0x0002 → Pressure      (uint16, /10.0 = hPa)
 //    0x0003 → Illuminance   (uint16, ×10.0 = lux)
 // ============================================================
-File         dataFile;
 RTC_DS3231   rtc;
 ModbusMaster solarNode;
 ModbusMaster windNode;
@@ -119,7 +90,6 @@ char ATM[10],  LUX[10];
 char RAIN[10];
 char SOIL_TEMP[10], SOIL_MOIST[10];
 char BAT[10],  VOLT[10];
-char timestamp[32];
 
 // Rain gauge ISR variables — volatile: modified in ISR, read in main
 volatile unsigned long tipCount         = 0;
@@ -138,7 +108,6 @@ void querySoilRS485();
 void queryRain();
 void queryBattery();
 void flushAllSerials();
-void backupData();
 void sendToESP(const char* key, const char* value);
 void countTips();
 void preTransmission();
@@ -188,8 +157,7 @@ void sendToESP(const char* key, const char* value) {
 // ============================================================
 //  FLUSH ALL SERIALS
 //  TX flush + RX drain on all 3 UART buses
-//  Called BEFORE SD write — clears RS485 bus residue
-//  Prevents UART activity from corrupting SPI SD transaction
+//  Clears pending RX bytes on all UART buses
 // ============================================================
 void flushAllSerials() {
   wdt_reset();
@@ -252,28 +220,6 @@ void setup() {
   delay(300);
   Serial.println(F("[OK] RS485 Soil — Slave(0x01) @ 4800 baud"));
 
-  // SD card — hardware SPI
-  pinMode(SD_CS_PIN,   OUTPUT);
-  pinMode(SD_MOSI_PIN, OUTPUT);
-  pinMode(SD_MISO_PIN, INPUT);
-  pinMode(SD_SCK_PIN,  OUTPUT);
-  delay(200);
-  if (!SD.begin(SD_CS_PIN)) {
-    Serial.println(F("[ERROR] SD FAILED! Check CS=53 MOSI=51 MISO=50 SCK=52, FAT32"));
-  } else {
-    Serial.println(F("[OK] SD card Ready."));
-    if (!SD.exists("data.csv")) {
-      dataFile = SD.open("data.csv", FILE_WRITE);
-      if (dataFile) {
-        dataFile.println(F("DateTime,Solar_Rad(W/m2),Wind_Spd(kph),Wind_Angle(deg),Temp(C),Humidity(%RH),Pressure(hPa),Lux,Rain(mm),Soil_Temp(C),Soil_Moist(%),Battery(%),Voltage(V)"));
-        dataFile.close();
-        Serial.println(F("[OK] data.csv created with header."));
-      }
-    } else {
-      Serial.println(F("[OK] data.csv found — appending."));
-    }
-  }
-
   // Init all data buffers — prevents garbage on first SD write
   strcpy(TSR,        "0.0");
   strcpy(WSP,        "0.00");
@@ -299,22 +245,18 @@ void setup() {
 }
 
 // ============================================================
-//  MAIN LOOP — "finish-then-wait" no-overlap pattern
+//  MAIN LOOP — continuous sequential polling
 //
 //  Execution order:
 //    Serial2 bus: Solar → Wind → Temp/Hum → Pressure → Lux
 //    Serial3 bus: Soil
 //    Interrupt:   Rain
 //    Analog:      Battery
-//    Flush → SD write
-//    Remainder wait (padded to TARGET_CYCLE_MS)
+//    Flush only
 //
-//  wdt_reset() between every step — no step exceeds ~3s
-//  Remainder wait uses 7s chunks with pet = safe for long rests
+//  wdt_reset() between every step — no step exceeds ~3–4s
 // ============================================================
 void loop() {
-  unsigned long cycleStart = millis();
-
   // ── RS485 MAIN BUS (Serial2 @ 9600) ──────────────────────
   querySolarRadiation();
   wdt_reset();
@@ -343,36 +285,9 @@ void loop() {
   queryRain();
   wdt_reset();
 
-  // ── FLUSH → SD WRITE ──────────────────────────────────────
+  // ── FLUSH ─────────────────────────────────────────────────
   flushAllSerials();
   wdt_reset();
-  backupData();
-  wdt_reset();
-
-  // ── REMAINDER WAIT ────────────────────────────────────────
-  // Pad cycle to exactly TARGET_CYCLE_MS.
-  // If cycle already exceeded target → remainder = 0, no delay.
-  // Pet WDT every 7s during long wait (8s timeout, 1s margin).
-  unsigned long elapsed   = millis() - cycleStart;
-  unsigned long remainder = (elapsed < TARGET_CYCLE_MS)
-                            ? (TARGET_CYCLE_MS - elapsed)
-                            : 0UL;
-
-  Serial.print(F("[CYCLE] active="));
-  Serial.print(elapsed);
-  Serial.print(F("ms  rest="));
-  Serial.print(remainder);
-  Serial.println(F("ms"));
-
-  while (remainder > 7000UL) {
-    delay(7000);
-    wdt_reset();
-    remainder -= 7000UL;
-  }
-  if (remainder > 0) {
-    delay(remainder);
-    wdt_reset();
-  }
 }
 
 // ============================================================
@@ -497,12 +412,12 @@ void queryAirHum() {
 // ============================================================
 void queryAtmosphericPressure() {
   delay(200);
-  uint8_t result = sensorNode.readHoldingRegisters(0x0000, 1);
+  uint8_t result = sensorNode.readHoldingRegisters(0x0002, 1);
   delay(200);
 
   if (result == sensorNode.ku8MBSuccess) {
     uint16_t raw = sensorNode.getResponseBuffer(0);
-    float val = static_cast<float>(raw) / 10.0 + 967.2;  // Calibration adjustment
+    float val = static_cast<float>(raw) / 10.0;
     dtostrf(val, 1, 1, ATM);
     Serial.print(F("[OK] Pressure: ")); Serial.print(ATM); Serial.println(F(" hPa"));
   } else {
@@ -543,6 +458,7 @@ void queryIlluminance() {
   sendToESP("LUX", LUX);
   delay(200);
 }
+
 
 // ============================================================
 //  SOIL TEMPERATURE & MOISTURE — Slave 0x01, Serial3 @ 4800
@@ -628,7 +544,10 @@ void queryRain() {
     pendingRain = 0.0;  // reset only after send completes
     delay(200);
   } else {
-    Serial.println(F("[RAIN][SKIP] no new rain, nothing sent"));
+    strcpy(RAIN, "0.00");
+    sendToESP("RR", RAIN);
+    Serial.println(F("[RAIN] no new rain, sent RR=0.00"));
+    delay(200);
   }
 }
 
@@ -656,39 +575,3 @@ void queryBattery() {
   sendToESP("V",   VOLT); delay(200);
 }
 
-// ============================================================
-//  BACKUP TO SD CARD
-//  Called AFTER flushAllSerials() — UART buses quiet during SPI
-//  Appends one CSV row per cycle
-//  wdt_reset() before open and after close — both can block on
-//  slow cards (FAT directory update on close ≈ 0.5–1.5s)
-// ============================================================
-void backupData() {
-  wdt_reset();
-  DateTime now = rtc.now();
-  sprintf(timestamp, "%02d:%02d:%02d %02d/%02d/%04d",
-    now.hour(), now.minute(), now.second(),
-    now.day(),  now.month(),  now.year());
-
-  dataFile = SD.open("data.csv", FILE_WRITE);
-  if (dataFile) {
-    dataFile.print(timestamp);  dataFile.print(",");
-    dataFile.print(TSR);        dataFile.print(",");
-    dataFile.print(WSP);        dataFile.print(",");
-    dataFile.print(WA);         dataFile.print(",");
-    dataFile.print(TEMP);       dataFile.print(",");
-    dataFile.print(HUM);        dataFile.print(",");
-    dataFile.print(ATM);        dataFile.print(",");
-    dataFile.print(LUX);        dataFile.print(",");
-    dataFile.print(RAIN);       dataFile.print(",");
-    dataFile.print(SOIL_TEMP);  dataFile.print(",");
-    dataFile.print(SOIL_MOIST); dataFile.print(",");
-    dataFile.print(BAT);        dataFile.print(",");
-    dataFile.println(VOLT);
-    dataFile.close();
-    wdt_reset();
-    Serial.print(F("[OK] SD logged → ")); Serial.println(timestamp);
-  } else {
-    Serial.println(F("[ERR] Cannot open data.csv!"));
-  }
-}
